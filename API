@@ -1,0 +1,835 @@
+require("dotenv").config();
+const express    = require("express");
+const http       = require("http");
+const crypto     = require("crypto");
+const { Server } = require("socket.io");
+const {
+    Client, GatewayIntentBits,
+    ActionRowBuilder, ButtonBuilder, ButtonStyle,
+    EmbedBuilder, Events, ChannelType, Partials,
+    ModalBuilder, TextInputBuilder, TextInputStyle,
+} = require("discord.js");
+const mongoose = require("mongoose");
+
+// ══════════════════════════════════════════════════════════════
+//  CONSTANTES
+// ══════════════════════════════════════════════════════════════
+const BRAINROT_MAX      = 200;
+const PRESENCE_TTL      = 2  * 60 * 1_000;
+const ONLINE_STALE_MS   = 30 * 1_000;
+const RATE_LIMIT_MAX    = 80;
+const RATE_LIMIT_WINDOW = 60_000;
+const BLOCK_DURATION    = 5  * 60 * 1_000;
+const LIFETIME_VALUE    = 9_999_999_999_999;
+const KEY_WARN_BEFORE   = 30 * 60 * 1_000;
+
+const COLORS = {
+    accent:  0x00DC50,
+    danger:  0xFF3C3C,
+    warning: 0xFFA500,
+    info:    0x00CCFF,
+    gold:    0xFFD700,
+    dark:    0x0A100A,
+};
+
+const TIER_COLORS = {
+    GOD:      0xFFD700,
+    MYTHIC:   0xFF3C3C,
+    LEGENDARY:0xFF8C00,
+    EPIC:     0x9B59B6,
+    RARE:     0x00CCFF,
+    MID:      0x00DC50,
+    LOW:      0x888888,
+};
+
+// ══════════════════════════════════════════════════════════════
+//  VARIÁVEIS DE AMBIENTE
+// ══════════════════════════════════════════════════════════════
+function requireEnv(name) {
+    const val = process.env[name];
+    if (!val) { console.error(`[FATAL] Variável não definida: ${name}`); process.exit(1); }
+    return val;
+}
+
+const ADMIN_PASS    = requireEnv("ADMIN_PASS");
+const SCRIPT_SECRET = requireEnv("SCRIPT_SECRET");
+const XOR_KEY       = requireEnv("XOR_KEY");
+const MONGODB_URI   = requireEnv("MONGODB_URI");
+
+const CLIENT_HEADER      = process.env.CLIENT_HEADER      || "CashCardNotifier-v1";
+const DISCORD_TOKEN_LOGS = process.env.DISCORD_TOKEN_LOGS || "";
+const DISCORD_TOKEN_PANEL= process.env.DISCORD_TOKEN_PANEL|| "";
+const LOGS_CHANNEL_ID    = process.env.LOGS_CHANNEL_ID    || "";
+const PANEL_CHANNEL_ID   = process.env.PANEL_CHANNEL_ID   || "";
+const REPORT_CHANNEL_ID  = process.env.REPORT_CHANNEL_ID  || ""; // canal onde os brainrots aparecem
+const SCRIPT_URL         = process.env.SCRIPT_URL         || "";
+const BUYER_ROLE_ID      = process.env.BUYER_ROLE_ID      || "";
+
+const ADMIN_ROLE_IDS = (process.env.ADMIN_ROLE_IDS || "").split(",").filter(Boolean);
+
+// ══════════════════════════════════════════════════════════════
+//  MONGOOSE
+// ══════════════════════════════════════════════════════════════
+mongoose.connect(MONGODB_URI)
+    .then(() => { console.log("[DB] MongoDB conectado!"); loadKeys(); })
+    .catch(e  => { console.error("[DB] Erro fatal:", e.message); process.exit(1); });
+
+const KeySchema = new mongoose.Schema({
+    name:      { type: String, required: true, unique: true },
+    expiry:    { type: Number, default: LIFETIME_VALUE },
+    paused:    { type: Boolean, default: false },
+    remaining: { type: Number, default: 0 },
+    hwid:      { type: String, default: null },
+    discordId: { type: String, default: null },
+    warnSent:  { type: Boolean, default: false },
+});
+const KeyModel = mongoose.model("Key", KeySchema);
+
+const BrainrotLogSchema = new mongoose.Schema({
+    name:      String,
+    value:     Number,
+    valueText: String,
+    mutation:  String,
+    traits:    [String],
+    tier:      String,
+    ownerName: String,
+    jobId:     String,
+    placeId:   String,
+    inDuel:    { type: Boolean, default: false },
+    scanner:   String,
+    createdAt: { type: Date, default: Date.now },
+});
+const BrainrotLog = mongoose.model("BrainrotLog", BrainrotLogSchema);
+
+// ══════════════════════════════════════════════════════════════
+//  ESTADO EM MEMÓRIA
+// ══════════════════════════════════════════════════════════════
+const keys      = {};
+const brainrots = [];
+const presence  = {};
+const kicked    = {};
+
+// ══════════════════════════════════════════════════════════════
+//  UTILITÁRIOS
+// ══════════════════════════════════════════════════════════════
+function xorObfuscate(value) {
+    if (!value) return value;
+    const str = String(value);
+    let result = "";
+    for (let i = 0; i < str.length; i++)
+        result += String.fromCharCode(str.charCodeAt(i) ^ XOR_KEY.charCodeAt(i % XOR_KEY.length));
+    return Buffer.from(result, "binary").toString("base64");
+}
+
+function safeCompare(a, b) {
+    try {
+        const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+        if (ba.length !== bb.length) return false;
+        return crypto.timingSafeEqual(ba, bb);
+    } catch { return false; }
+}
+
+const wrongPass = (pass) => !safeCompare(pass, ADMIN_PASS);
+const findKey   = (name) => Object.keys(keys).find(k => k.toLowerCase() === (name || "").trim().toLowerCase());
+
+const formatTime = (ms) => {
+    if (ms === Infinity || ms >= LIFETIME_VALUE) return "Lifetime ♾️";
+    if (ms <= 0) return "Expirado";
+    const t = Math.floor(ms / 1000);
+    const d = Math.floor(t / 86400), h = Math.floor((t % 86400) / 3600), m = Math.floor((t % 3600) / 60);
+    const parts = [];
+    if (d > 0) parts.push(d + "d");
+    if (h > 0) parts.push(h + "h");
+    parts.push(m + "m");
+    return parts.join(" ");
+};
+
+function formatValueNum(n) {
+    if (n >= 1e12) return (n / 1e12).toFixed(1) + "T";
+    if (n >= 1e9)  return (n / 1e9).toFixed(1)  + "B";
+    if (n >= 1e6)  return (n / 1e6).toFixed(1)  + "M";
+    if (n >= 1e3)  return (n / 1e3).toFixed(1)  + "K";
+    return String(Math.floor(n));
+}
+
+function generateKey() {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let r = "CC-";
+    for (let i = 0; i < 10; i++) r += chars[Math.floor(Math.random() * chars.length)];
+    return r;
+}
+
+// ══════════════════════════════════════════════════════════════
+//  BRAINROT — PUSH + DISCORD EMBED
+// ══════════════════════════════════════════════════════════════
+async function pushBrainrot(payload) {
+    brainrots.push(payload);
+    if (brainrots.length > BRAINROT_MAX) brainrots.shift();
+
+    // Emite pro script do usuário via Socket.IO
+    io.emit("brainrot", payload);
+
+    // Envia embed no canal do Discord
+    await sendBrainrotEmbed(payload);
+}
+
+async function sendBrainrotEmbed(payload) {
+    if (!REPORT_CHANNEL_ID) return;
+    try {
+        const ch = await clientLogs.channels.fetch(REPORT_CHANNEL_ID).catch(() => null);
+        if (!ch) return;
+
+        const color  = TIER_COLORS[payload.tier?.toUpperCase()] ?? COLORS.accent;
+        const traits = payload.traits?.length ? payload.traits.join(", ") : "Nenhum";
+
+        const embed = new EmbedBuilder()
+            .setTitle(`${payload.name}`)
+            .setColor(color)
+            .addFields(
+                { name: "💰 Valor",    value: `\`$${payload.valueText}/s\``,      inline: true },
+                { name: "🧬 Mutação",  value: `\`${payload.mutation}\``,           inline: true },
+                { name: "🏷️ Tier",    value: `\`${payload.tier}\``,               inline: true },
+                { name: "👤 Dono",     value: `\`${payload.ownerName}\``,          inline: true },
+                { name: "⚔️ Duelo",   value: payload.inDuel ? "✅ Sim" : "❌ Não", inline: true },
+                { name: "🖥️ Scanner", value: `\`${payload.scanner}\``,            inline: true },
+                { name: "✨ Traits",   value: `\`${traits}\``,                     inline: false },
+            )
+            .setFooter({ text: `Job ID disponível no script` })
+            .setTimestamp();
+
+        await ch.send({ embeds: [embed] });
+    } catch (e) {
+        console.error("[DISCORD] Erro ao enviar embed:", e.message);
+    }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  DB — KEYS
+// ══════════════════════════════════════════════════════════════
+async function loadKeys() {
+    try {
+        const docs = await KeyModel.find({});
+        let expired = 0;
+        for (const d of docs) {
+            const expiry    = d.expiry    >= LIFETIME_VALUE ? Infinity : d.expiry;
+            const remaining = d.remaining >= LIFETIME_VALUE ? Infinity : d.remaining;
+            if (expiry !== Infinity && !d.paused && expiry - Date.now() <= 0) {
+                await KeyModel.deleteOne({ name: d.name }); expired++; continue;
+            }
+            keys[d.name] = { expiry, paused: d.paused, remaining, hwid: d.hwid || null, discordId: d.discordId || null, warnSent: d.warnSent || false };
+        }
+        console.log(`[DB] ${Object.keys(keys).length} keys carregadas. ${expired} expiradas removidas.`);
+    } catch (e) { console.error("[DB] Erro ao carregar keys:", e.message); }
+}
+
+async function saveKey(name) {
+    try {
+        const raw = { ...keys[name] };
+        if (raw.expiry    === Infinity) raw.expiry    = LIFETIME_VALUE;
+        if (raw.remaining === Infinity) raw.remaining = LIFETIME_VALUE;
+        await KeyModel.findOneAndUpdate({ name }, { name, ...raw }, { upsert: true, new: true });
+    } catch (e) { console.error("[DB] Erro ao salvar key:", e.message); }
+}
+
+async function deleteKey(name) {
+    try { await KeyModel.deleteOne({ name }); }
+    catch (e) { console.error("[DB] Erro ao deletar key:", e.message); }
+}
+
+// ══════════════════════════════════════════════════════════════
+//  OPERAÇÕES DE KEY
+// ══════════════════════════════════════════════════════════════
+async function opCreateKey(name, durationMs) {
+    if (findKey(name)) return { ok: false, msg: `❌ \`${name}\` já existe!` };
+    if (durationMs <= 0) return { ok: false, msg: "❌ Duração inválida!" };
+    keys[name] = { expiry: Date.now() + durationMs, paused: false, remaining: durationMs, hwid: null, discordId: null, warnSent: false };
+    await saveKey(name);
+    return { ok: true, msg: `✅ \`${name}\` criada! **${formatTime(durationMs)}**` };
+}
+
+async function opCreateLifetime(name) {
+    if (findKey(name)) return { ok: false, msg: `❌ \`${name}\` já existe!` };
+    keys[name] = { expiry: Infinity, paused: false, remaining: Infinity, hwid: null, discordId: null, warnSent: false };
+    await saveKey(name);
+    return { ok: true, msg: `✅ \`${name}\` Lifetime ♾️` };
+}
+
+async function opRevokeKey(name) {
+    if (name.toLowerCase() === "all") {
+        const count = Object.keys(keys).length;
+        for (const k of Object.keys(keys)) { delete keys[k]; await deleteKey(k); }
+        return { ok: true, msg: `🗑️ **${count}** keys removidas.` };
+    }
+    const t = findKey(name);
+    if (!t) return { ok: false, msg: "❌ Key não encontrada." };
+    delete keys[t]; await deleteKey(t);
+    return { ok: true, msg: `🗑️ \`${t}\` removida.` };
+}
+
+async function opTogglePause(name) {
+    const t = findKey(name);
+    if (!t) return { ok: false, msg: "❌ Key não encontrada." };
+    const d = keys[t];
+    if (d.paused) {
+        d.expiry = Date.now() + d.remaining; d.paused = false;
+        await saveKey(t); return { ok: true, msg: `▶️ \`${t}\` retomada!` };
+    }
+    d.remaining = d.expiry === Infinity ? Infinity : d.expiry - Date.now(); d.paused = true;
+    await saveKey(t); return { ok: true, msg: `⏸️ \`${t}\` pausada!` };
+}
+
+async function opResetHwid(name) {
+    if (name.toLowerCase() === "all") {
+        let count = 0;
+        for (const k of Object.keys(keys)) { keys[k].hwid = null; kicked[k.toLowerCase()] = Date.now(); await saveKey(k); count++; }
+        return { ok: true, msg: `✅ HWID de **${count}** keys resetado!` };
+    }
+    const t = findKey(name);
+    if (!t) return { ok: false, msg: "❌ Key não encontrada." };
+    keys[t].hwid = null; kicked[t.toLowerCase()] = Date.now(); await saveKey(t);
+    return { ok: true, msg: `✅ HWID de \`${t}\` resetado!` };
+}
+
+async function opAddTime(name, extraMs) {
+    if (extraMs <= 0) return { ok: false, msg: "❌ Tempo inválido!" };
+    const t = findKey(name);
+    if (!t) return { ok: false, msg: "❌ Key não encontrada." };
+    const d = keys[t];
+    if (d.paused) d.remaining += extraMs;
+    else if (d.expiry !== Infinity) d.expiry += extraMs;
+    d.warnSent = false; await saveKey(t);
+    return { ok: true, msg: `✅ **${formatTime(extraMs)}** adicionado a \`${t}\`!` };
+}
+
+// ══════════════════════════════════════════════════════════════
+//  VALIDAÇÃO DE KEY
+// ══════════════════════════════════════════════════════════════
+function checkKey(key, secret, hwid) {
+    if (secret !== SCRIPT_SECRET) return { ok: false, error: "Secret invalido" };
+    const keyClean  = (key  || "").trim();
+    const hwidClean = (hwid || "").trim() || null;
+    const keyName   = findKey(keyClean);
+    const data      = keys[keyName];
+    if (!data)       return { ok: false, error: "Chave nao existe" };
+    if (data.paused) return { ok: false, error: "Chave pausada" };
+    if (data.expiry !== Infinity && data.expiry - Date.now() <= 0) {
+        delete keys[keyName]; deleteKey(keyName);
+        return { ok: false, error: "Chave expirada" };
+    }
+    if (hwidClean) {
+        if (!data.hwid) { data.hwid = hwidClean; saveKey(keyName); }
+        else if (data.hwid !== hwidClean) return { ok: false, error: "HWID invalido" };
+    }
+    return { ok: true, data, keyName };
+}
+
+// ══════════════════════════════════════════════════════════════
+//  EXPRESS + SOCKET.IO
+// ══════════════════════════════════════════════════════════════
+const app    = express();
+const server = http.createServer(app);
+const io     = new Server(server, {
+    cors: { origin: "*", methods: ["GET", "POST"] },
+    allowEIO3: true,
+    transports: ["polling", "websocket"],
+});
+const port = process.env.PORT || 3000;
+
+app.use(express.json());
+app.use((req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin",  "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,x-admin-pass,x-cashcard-client");
+    if (req.method === "OPTIONS") return res.sendStatus(200);
+    next();
+});
+
+// ── Rate limit ────────────────────────────────────────────────
+const rateLimitMap = {}, blockedIPs = {};
+function getRealIP(req) {
+    return (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
+}
+function rateLimitMiddleware(req, res, next) {
+    const freeRoutes = ["/health", "/", "/api/admin"];
+    if (freeRoutes.some(r => req.path.startsWith(r))) return next();
+    const ip = getRealIP(req), now = Date.now();
+    if (blockedIPs[ip]) {
+        if (now < blockedIPs[ip]) return res.status(429).json({ status: "error", message: "IP bloqueado." });
+        delete blockedIPs[ip];
+    }
+    if (!rateLimitMap[ip] || now - rateLimitMap[ip].windowStart > RATE_LIMIT_WINDOW) {
+        rateLimitMap[ip] = { count: 1, windowStart: now }; return next();
+    }
+    rateLimitMap[ip].count++;
+    if (rateLimitMap[ip].count > RATE_LIMIT_MAX) {
+        blockedIPs[ip] = now + BLOCK_DURATION;
+        return res.status(429).json({ status: "error", message: "Muitas requisições." });
+    }
+    next();
+}
+app.use(rateLimitMiddleware);
+
+// ── Middlewares ───────────────────────────────────────────────
+function requireClientHeader(req, res, next) {
+    const header = req.headers["x-cashcard-client"];
+    if (!header || header !== CLIENT_HEADER)
+        return res.status(403).json({ status: "error", message: "Acesso negado." });
+    next();
+}
+function requireAdminPass(req, res, next) {
+    const pass = req.headers["x-admin-pass"] || req.query.pass;
+    if (!safeCompare(pass, ADMIN_PASS)) return res.status(401).json({ error: "Sem permissão." });
+    next();
+}
+
+// ── Socket.IO auth ────────────────────────────────────────────
+io.use((socket, next) => {
+    const key    = socket.handshake.auth?.key    || socket.handshake.query?.key;
+    const secret = socket.handshake.auth?.secret || socket.handshake.query?.secret;
+    const hwid   = socket.handshake.auth?.hwid   || socket.handshake.query?.hwid;
+    const header = socket.handshake.headers?.["x-cashcard-client"];
+    if (!header || header !== CLIENT_HEADER) return next(new Error("Acesso negado."));
+    const r = checkKey(key, secret, hwid);
+    if (!r.ok) return next(new Error(r.error));
+    socket.keyName = r.keyName;
+    next();
+});
+io.on("connection", (socket) => {
+    console.log(`[SOCKET] Conectado: ${socket.keyName}`);
+    socket.on("disconnect", () => console.log(`[SOCKET] DC: ${socket.keyName}`));
+});
+
+// ══════════════════════════════════════════════════════════════
+//  LIMPEZA PERIÓDICA
+// ══════════════════════════════════════════════════════════════
+setInterval(async () => {
+    const now = Date.now();
+    for (const [name, data] of Object.entries(keys)) {
+        if (data.expiry !== Infinity && !data.paused && data.expiry - now <= 0) {
+            console.log(`[EXPIRE] Key ${name} expirou.`);
+            delete keys[name]; await deleteKey(name);
+        }
+    }
+    for (const [sid, info] of Object.entries(presence)) {
+        if (now - info.lastSeen > PRESENCE_TTL) delete presence[sid];
+    }
+}, 60_000);
+
+// Aviso antes de expirar
+setInterval(async () => {
+    const now = Date.now();
+    for (const [name, data] of Object.entries(keys)) {
+        if (data.expiry === Infinity || data.paused || data.warnSent) continue;
+        const rem = data.expiry - now;
+        if (rem > 0 && rem <= KEY_WARN_BEFORE) {
+            data.warnSent = true; await saveKey(name);
+            if (data.discordId) {
+                try {
+                    const user = await clientLogs.users.fetch(data.discordId);
+                    if (user) user.send({ embeds: [new EmbedBuilder().setColor(COLORS.warning).setTitle("⚠️ Sua key vai expirar!").setDescription(`Sua key \`${name}\` expira em **${formatTime(rem)}**. Renove agora!`).setTimestamp()] }).catch(() => {});
+                } catch {}
+            }
+        }
+    }
+}, 5 * 60_000);
+
+// ══════════════════════════════════════════════════════════════
+//  ROTAS — SCANNER (Lua envia brainrot encontrado)
+// ══════════════════════════════════════════════════════════════
+
+// POST /api/report — Scanner envia o brainrot → Discord + Socket.IO
+app.post("/api/report", requireClientHeader, async (req, res) => {
+    const { secret, name, value, mutation, traits, tier, ownerName, jobId, placeId, inDuel, scanner } = req.body;
+    if (secret !== SCRIPT_SECRET) return res.status(403).json({ status: "error", message: "Secret inválido." });
+
+    const numValue = parseFloat(value) || 0;
+    const payload  = {
+        id:        Date.now().toString(),
+        name:      name      || "Brainrot",
+        value:     numValue,
+        valueText: formatValueNum(numValue),
+        mutation:  mutation  || "Normal",
+        traits:    Array.isArray(traits) ? traits : [],
+        tier:      tier      || "MID",
+        ownerName: ownerName || "?",
+        jobId:     xorObfuscate(jobId || ""),
+        placeId:   placeId   || "",
+        inDuel:    !!inDuel,
+        scanner:   scanner   || "unknown",
+        createdAt: new Date().toISOString(),
+    };
+
+    // Envia pro Discord e pro script do usuário
+    await pushBrainrot(payload);
+
+    // Salva no banco
+    BrainrotLog.create({ ...payload, jobId: jobId || "" }).catch(() => {});
+
+    console.log(`[REPORT] ${name} | $${formatValueNum(numValue)}/s | Tier: ${tier} | Owner: ${ownerName}`);
+    res.json({ status: "ok", id: payload.id });
+});
+
+// GET /api/latest — Script pega o brainrot mais recente
+app.get("/api/latest", requireClientHeader, (req, res) => {
+    const r = checkKey(req.query.key, req.query.secret, req.query.hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    if (!brainrots.length) return res.json({ status: "waiting" });
+    const latest = brainrots[brainrots.length - 1];
+    if (latest.id === req.query.lastId) return res.json({ status: "waiting" });
+    res.json({ status: "success", ...latest });
+});
+
+// GET /api/logs — Histórico em memória
+app.get("/api/logs", requireClientHeader, (req, res) => {
+    const r = checkKey(req.query.key, req.query.secret, req.query.hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    const limit  = Math.min(parseInt(req.query.limit) || 50, 200);
+    const recent = [...brainrots].reverse().slice(0, limit);
+    res.json({ status: "ok", count: recent.length, logs: recent });
+});
+
+// GET /api/history — Histórico do banco
+app.get("/api/history", requireClientHeader, async (req, res) => {
+    const r = checkKey(req.query.key, req.query.secret, req.query.hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 50, 500);
+        const tier  = req.query.tier;
+        const query = tier ? { tier } : {};
+        const logs  = await BrainrotLog.find(query).sort({ createdAt: -1 }).limit(limit);
+        res.json({ status: "ok", count: logs.length, logs });
+    } catch (e) {
+        res.status(500).json({ status: "error", message: "Erro ao buscar histórico." });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  ROTAS — VALIDAÇÃO / PRESENÇA
+// ══════════════════════════════════════════════════════════════
+app.get("/validate", requireClientHeader, (req, res) => {
+    const r = checkKey(req.query.key, req.query.secret, req.query.hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    res.json({ status: "success", time_left: r.data.expiry === Infinity ? LIFETIME_VALUE : r.data.expiry - Date.now() });
+});
+
+app.post("/presence", requireClientHeader, (req, res) => {
+    const { key, secret, hwid, sessionId, name } = req.query;
+    const r = checkKey(key, secret, hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    presence[sessionId || name] = { name: name || "Unknown", lastSeen: Date.now(), key: (key || "").trim() };
+    res.json({ status: "ok" });
+});
+
+app.get("/presence", requireClientHeader, (req, res) => {
+    const r = checkKey(req.query.key, req.query.secret, req.query.hwid);
+    if (!r.ok) return res.status(403).json({ status: "error", message: r.error });
+    const now = Date.now(), active = {};
+    for (const [sid, info] of Object.entries(presence)) {
+        if (now - info.lastSeen < ONLINE_STALE_MS) active[info.name] = true;
+        else delete presence[sid];
+    }
+    res.json(Object.keys(active).sort());
+});
+
+app.get("/kicked", requireClientHeader, (req, res) => {
+    if (req.query.secret !== SCRIPT_SECRET) return res.json({ kicked: false });
+    const keyName = findKey(req.query.key);
+    if (!keyName) return res.json({ kicked: false });
+    const ts = kicked[keyName.toLowerCase()];
+    if (ts) { delete kicked[keyName.toLowerCase()]; return res.json({ kicked: true }); }
+    res.json({ kicked: false });
+});
+
+// ══════════════════════════════════════════════════════════════
+//  ROTAS — ADMIN (HTTP)
+// ══════════════════════════════════════════════════════════════
+app.get("/api/admin/keys", requireAdminPass, (req, res) => {
+    const now  = Date.now();
+    const list = Object.entries(keys).map(([name, d]) => ({
+        name,
+        expiry:    d.expiry === Infinity ? null : d.expiry,
+        timeLeft:  d.expiry === Infinity ? "Lifetime" : formatTime(d.expiry - now),
+        paused:    d.paused,
+        hwid:      d.hwid,
+        discordId: d.discordId,
+    }));
+    res.json({ count: list.length, keys: list });
+});
+
+app.post("/api/admin/key/create",     requireAdminPass, async (req, res) => { const { name, hours, lifetime } = req.body; if (!name) return res.status(400).json({ error: "Nome obrigatório." }); res.json(lifetime ? await opCreateLifetime(name) : await opCreateKey(name, (parseFloat(hours) || 1) * 3_600_000)); });
+app.post("/api/admin/key/revoke",     requireAdminPass, async (req, res) => { const { name } = req.body; if (!name) return res.status(400).json({ error: "Nome obrigatório." }); res.json(await opRevokeKey(name)); });
+app.post("/api/admin/key/pause",      requireAdminPass, async (req, res) => { const { name } = req.body; if (!name) return res.status(400).json({ error: "Nome obrigatório." }); res.json(await opTogglePause(name)); });
+app.post("/api/admin/key/reset-hwid", requireAdminPass, async (req, res) => { const { name } = req.body; if (!name) return res.status(400).json({ error: "Nome obrigatório." }); res.json(await opResetHwid(name)); });
+app.post("/api/admin/key/add-time",   requireAdminPass, async (req, res) => { const { name, hours } = req.body; if (!name || !hours) return res.status(400).json({ error: "Dados obrigatórios." }); res.json(await opAddTime(name, parseFloat(hours) * 3_600_000)); });
+app.post("/api/admin/clear-logs",     requireAdminPass, (req, res) => { const count = brainrots.length; brainrots.length = 0; res.json({ ok: true, cleared: count }); });
+
+app.get("/api/admin/stats", requireAdminPass, async (req, res) => {
+    const now    = Date.now();
+    const all    = Object.values(keys);
+    const active = all.filter(d => !d.paused && (d.expiry === Infinity || d.expiry - now > 0));
+    const paused = all.filter(d => d.paused);
+    const online = Object.values(presence).filter(p => now - p.lastSeen < ONLINE_STALE_MS);
+    const total  = await BrainrotLog.countDocuments();
+    const hoje   = await BrainrotLog.countDocuments({ createdAt: { $gte: new Date(new Date().setHours(0,0,0,0)) } });
+    res.json({ totalKeys: all.length, activeKeys: active.length, pausedKeys: paused.length, onlineNow: online.length, totalBrainrots: total, todayBrainrots: hoje, inMemory: brainrots.length });
+});
+
+// ══════════════════════════════════════════════════════════════
+//  ROTAS GERAIS
+// ══════════════════════════════════════════════════════════════
+app.get("/health", (_, res) => res.json({ status: "ok", time: Date.now(), keys: Object.keys(keys).length, brainrots: brainrots.length }));
+app.get("/",       (_, res) => res.send("<h1>Cash Or Card Notifier API ✅</h1>"));
+
+// ══════════════════════════════════════════════════════════════
+//  DISCORD — BOT LOGS (painel admin)
+// ══════════════════════════════════════════════════════════════
+const clientLogs = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+});
+
+function buildAdminEmbed() {
+    return new EmbedBuilder()
+        .setTitle("🌿 Cash Or Card Notifier — Painel Admin")
+        .setColor(COLORS.accent)
+        .setDescription("Gerencie keys e visualize estatísticas.")
+        .setTimestamp();
+}
+
+function buildAdminRows() {
+    return [
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId("adm_create").setLabel("Criar Key").setEmoji("🔑").setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId("adm_lifetime").setLabel("Lifetime").setEmoji("♾️").setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId("adm_revoke").setLabel("Revogar").setEmoji("🗑️").setStyle(ButtonStyle.Danger),
+            new ButtonBuilder().setCustomId("adm_pause").setLabel("Pausar/Retomar").setEmoji("⏸️").setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId("adm_reset").setLabel("Reset HWID").setEmoji("🔄").setStyle(ButtonStyle.Secondary),
+        ),
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId("adm_addtime").setLabel("Add Tempo").setEmoji("⏱️").setStyle(ButtonStyle.Primary),
+            new ButtonBuilder().setCustomId("adm_lookup").setLabel("Lookup").setEmoji("🔍").setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId("adm_list").setLabel("Listar Keys").setEmoji("📋").setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId("adm_stats").setLabel("Stats").setEmoji("📊").setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId("adm_clear_logs").setLabel("Limpar Logs").setEmoji("🧹").setStyle(ButtonStyle.Danger),
+        ),
+    ];
+}
+
+function isAdmin(member) {
+    if (!ADMIN_ROLE_IDS.length) return true;
+    return ADMIN_ROLE_IDS.some(id => member?.roles?.cache?.has(id));
+}
+
+clientLogs.on("ready", async () => {
+    console.log(`[LOGS] Online: ${clientLogs.user.tag}`);
+    await sendAdminPanel();
+});
+
+async function sendAdminPanel() {
+    if (!LOGS_CHANNEL_ID) return;
+    try {
+        const ch   = await clientLogs.channels.fetch(LOGS_CHANNEL_ID);
+        if (!ch) return;
+        const msgs = await ch.messages.fetch({ limit: 20 });
+        for (const [, msg] of msgs) { if (msg.author.id === clientLogs.user.id) await msg.delete().catch(() => {}); }
+        await ch.send({ embeds: [buildAdminEmbed()], components: buildAdminRows() });
+    } catch (e) { console.error("[LOGS] Erro ao enviar painel:", e.message); }
+}
+
+clientLogs.on("messageCreate", async (msg) => {
+    if (msg.author.bot) return;
+    if (msg.content === "!panel") await sendAdminPanel();
+});
+
+clientLogs.on(Events.InteractionCreate, async (interaction) => {
+    if (interaction.isModalSubmit()) { await handleAdminModal(interaction); return; }
+    if (!interaction.isButton()) return;
+    if (!isAdmin(interaction.member)) { await interaction.reply({ content: "❌ Sem permissão.", flags: 64 }); return; }
+
+    const id = interaction.customId;
+    const modalMap = {
+        adm_create:     buildModalCreate,
+        adm_lifetime:   buildModalLifetime,
+        adm_revoke:     buildModalRevoke,
+        adm_pause:      buildModalPause,
+        adm_reset:      buildModalReset,
+        adm_addtime:    buildModalAddTime,
+        adm_lookup:     buildModalLookup,
+        adm_clear_logs: buildModalClearLogs,
+    };
+
+    if (id === "adm_list") {
+        await interaction.deferReply({ flags: 64 });
+        const now  = Date.now();
+        const list = Object.entries(keys);
+        if (!list.length) { await interaction.editReply({ content: "Nenhuma key." }); return; }
+        const desc = list.map(([name, d]) => {
+            const t = d.paused ? d.remaining : (d.expiry === Infinity ? Infinity : d.expiry - now);
+            return `${d.paused ? "⏸️" : "✅"} \`${name}\` — **${formatTime(t)}** ${d.discordId ? `<@${d.discordId}>` : ""}`;
+        }).join("\n").substring(0, 4000);
+        await interaction.editReply({ embeds: [new EmbedBuilder().setTitle("🔑 Keys").setColor(COLORS.accent).setDescription(desc).setTimestamp()] });
+        return;
+    }
+
+    if (id === "adm_stats") {
+        await interaction.deferReply({ flags: 64 });
+        const now    = Date.now();
+        const all    = Object.values(keys);
+        const active = all.filter(d => !d.paused && (d.expiry === Infinity || d.expiry - now > 0));
+        const paused = all.filter(d => d.paused);
+        const online = Object.values(presence).filter(p => now - p.lastSeen < ONLINE_STALE_MS);
+        const total  = await BrainrotLog.countDocuments();
+        const hoje   = await BrainrotLog.countDocuments({ createdAt: { $gte: new Date(new Date().setHours(0,0,0,0)) } });
+        await interaction.editReply({ embeds: [new EmbedBuilder()
+            .setTitle("📊 Stats")
+            .setColor(COLORS.accent)
+            .addFields(
+                { name: "🔑 Total Keys",   value: `\`${all.length}\``,        inline: true },
+                { name: "✅ Ativas",        value: `\`${active.length}\``,     inline: true },
+                { name: "⏸️ Pausadas",     value: `\`${paused.length}\``,     inline: true },
+                { name: "🟢 Online",        value: `\`${online.length}\``,     inline: true },
+                { name: "📦 Brainrots DB",  value: `\`${total}\``,            inline: true },
+                { name: "📅 Hoje",          value: `\`${hoje}\``,             inline: true },
+                { name: "💾 Em memória",    value: `\`${brainrots.length}\``, inline: true },
+            )
+            .setTimestamp()
+        ] });
+        return;
+    }
+
+    if (modalMap[id]) await interaction.showModal(modalMap[id]());
+});
+
+async function handleAdminModal(interaction) {
+    await interaction.deferReply({ flags: 64 });
+    const id       = interaction.customId;
+    const getField = (name) => { try { return interaction.fields.getTextInputValue(name); } catch { return ""; } };
+    const getMs    = () => { const h = parseInt(getField("horas")) || 0, m = parseInt(getField("minutos")) || 0; return (h * 3600 + m * 60) * 1000; };
+
+    if (id === "madm_create")     { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opCreateKey(getField("name").trim(), getMs())).msg });    return; }
+    if (id === "madm_lifetime")   { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opCreateLifetime(getField("name").trim())).msg });       return; }
+    if (id === "madm_revoke")     { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opRevokeKey(getField("name").trim())).msg });            return; }
+    if (id === "madm_pause")      { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opTogglePause(getField("name").trim())).msg });          return; }
+    if (id === "madm_reset")      { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opResetHwid(getField("name").trim())).msg });            return; }
+    if (id === "madm_addtime")    { if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; } await interaction.editReply({ content: (await opAddTime(getField("name").trim(), getMs())).msg });    return; }
+    if (id === "madm_clear_logs") {
+        if (wrongPass(getField("pass"))) { await interaction.editReply({ content: "❌ Senha incorreta!" }); return; }
+        const count = brainrots.length; brainrots.length = 0;
+        await interaction.editReply({ content: `🧹 **${count}** brainrots removidos da memória.` });
+        return;
+    }
+    if (id === "madm_lookup") {
+        const t = findKey(getField("name").trim());
+        if (!t) { await interaction.editReply({ content: "❌ Key não encontrada." }); return; }
+        const d = keys[t], now = Date.now();
+        await interaction.editReply({ embeds: [new EmbedBuilder()
+            .setTitle(`🔍 ${t}`)
+            .setColor(d.paused ? COLORS.warning : COLORS.accent)
+            .addFields(
+                { name: "⏱️ Tempo restante", value: d.expiry === Infinity ? "Lifetime ♾️" : formatTime(d.expiry - now), inline: true },
+                { name: "📌 Status",          value: d.paused ? "⏸️ Pausada" : "✅ Ativa",                               inline: true },
+                { name: "👤 Discord",         value: d.discordId ? `<@${d.discordId}>` : "*(não vinculado)*",            inline: true },
+                { name: "💻 HWID",            value: d.hwid ? `\`${d.hwid.substring(0,20)}...\`` : "*(não registrado)*", inline: true },
+            )
+            .setTimestamp()
+        ] });
+        return;
+    }
+}
+
+const mkInput = (id, label, placeholder = "", required = true) =>
+    new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId(id).setLabel(label).setStyle(TextInputStyle.Short).setRequired(required).setPlaceholder(placeholder)
+    );
+
+function buildModalCreate()    { return new ModalBuilder().setCustomId("madm_create").setTitle("🔑 Criar Key").addComponents(mkInput("name","Nome da key"),mkInput("horas","Horas","24"),mkInput("minutos","Minutos","0",false),mkInput("pass","Senha admin")); }
+function buildModalLifetime()  { return new ModalBuilder().setCustomId("madm_lifetime").setTitle("♾️ Criar Lifetime").addComponents(mkInput("name","Nome da key"),mkInput("pass","Senha admin")); }
+function buildModalRevoke()    { return new ModalBuilder().setCustomId("madm_revoke").setTitle("🗑️ Revogar Key").addComponents(mkInput("name","Nome (ou 'all')"),mkInput("pass","Senha admin")); }
+function buildModalPause()     { return new ModalBuilder().setCustomId("madm_pause").setTitle("⏸️ Pausar/Retomar Key").addComponents(mkInput("name","Nome da key"),mkInput("pass","Senha admin")); }
+function buildModalReset()     { return new ModalBuilder().setCustomId("madm_reset").setTitle("🔄 Reset HWID").addComponents(mkInput("name","Nome (ou 'all')"),mkInput("pass","Senha admin")); }
+function buildModalAddTime()   { return new ModalBuilder().setCustomId("madm_addtime").setTitle("⏱️ Adicionar Tempo").addComponents(mkInput("name","Nome da key"),mkInput("horas","Horas a adicionar","12"),mkInput("minutos","Minutos","0",false),mkInput("pass","Senha admin")); }
+function buildModalLookup()    { return new ModalBuilder().setCustomId("madm_lookup").setTitle("🔍 Lookup Key").addComponents(mkInput("name","Nome da key")); }
+function buildModalClearLogs() { return new ModalBuilder().setCustomId("madm_clear_logs").setTitle("🧹 Limpar Logs").addComponents(mkInput("pass","Senha admin")); }
+
+// ══════════════════════════════════════════════════════════════
+//  DISCORD — BOT PANEL (usuários gerenciam sua key)
+// ══════════════════════════════════════════════════════════════
+const clientPanel = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.DirectMessages],
+    partials: [Partials.Channel, Partials.Message],
+});
+const awaitingInput = {};
+
+clientPanel.on("ready", async () => {
+    console.log(`[PANEL] Online: ${clientPanel.user.tag}`);
+    if (!PANEL_CHANNEL_ID) return;
+    try {
+        const ch   = await clientPanel.channels.fetch(PANEL_CHANNEL_ID);
+        if (!ch) return;
+        const msgs = await ch.messages.fetch({ limit: 10 });
+        for (const [, msg] of msgs) { if (msg.author.id === clientPanel.user.id) await msg.delete().catch(() => {}); }
+        await ch.send({
+            embeds: [new EmbedBuilder().setTitle("🌿 Cash Or Card Notifier").setColor(COLORS.accent).setDescription("Use os botões abaixo para gerenciar sua key.").setTimestamp()],
+            components: [new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId("pnl_info").setLabel("Info da Key").setEmoji("📊").setStyle(ButtonStyle.Primary),
+                new ButtonBuilder().setCustomId("pnl_script").setLabel("Pegar Script").setEmoji("📋").setStyle(ButtonStyle.Success),
+                new ButtonBuilder().setCustomId("pnl_hwid").setLabel("Reset HWID").setEmoji("🔄").setStyle(ButtonStyle.Secondary),
+            )],
+        });
+    } catch (e) { console.error("[PANEL] Erro:", e.message); }
+});
+
+clientPanel.on("messageCreate", async (message) => {
+    if (message.author.bot) return;
+    if (message.channel.type !== ChannelType.DM) return;
+    const state = awaitingInput[message.author.id];
+    if (!state) return;
+    const key     = message.content.trim();
+    const keyName = findKey(key);
+    if (!keyName) { await message.reply("❌ Key não encontrada!"); return; }
+    const d = keys[keyName];
+    if (d.paused) { await message.reply("⏸️ Sua key está pausada."); return; }
+    if (d.expiry !== Infinity && d.expiry - Date.now() <= 0) { await message.reply("⌛ Sua key expirou!"); return; }
+    const { step } = state; delete awaitingInput[message.author.id];
+    const now = Date.now();
+    if (step === "info")   { await message.reply({ embeds: [new EmbedBuilder().setColor(COLORS.accent).setTitle("📊 Info da Key").addFields({ name: "🔑 Key", value: `\`${keyName}\``, inline: true },{ name: "⏱️ Tempo restante", value: d.expiry === Infinity ? "Lifetime ♾️" : formatTime(d.expiry - now), inline: true },{ name: "📌 Status", value: d.paused ? "⏸️ Pausada" : "✅ Ativa", inline: true }).setTimestamp()] }); return; }
+    if (step === "script") { await message.reply(SCRIPT_URL ? `📋 **Script:**\n\`\`\`lua\nloadstring(game:HttpGet("${SCRIPT_URL}"))()\n\`\`\`` : "❌ Script URL não configurada."); return; }
+    if (step === "hwid")   {
+        if (d.discordId && d.discordId !== message.author.id) { await message.reply("❌ Essa key pertence a outro Discord!"); return; }
+        d.discordId = message.author.id; d.hwid = null; kicked[keyName.toLowerCase()] = Date.now();
+        await saveKey(keyName); await message.reply("✅ HWID resetado com sucesso!"); return;
+    }
+});
+
+clientPanel.on(Events.InteractionCreate, async (interaction) => {
+    if (!interaction.isButton()) return;
+    const user  = interaction.user;
+    const steps = { pnl_info: "info", pnl_script: "script", pnl_hwid: "hwid" };
+    const msgs  = { pnl_info: "📊 Envie sua key:", pnl_script: "📋 Envie sua key:", pnl_hwid: "🔄 Envie sua key para resetar o HWID:" };
+    const step  = steps[interaction.customId];
+    if (!step) return;
+    await interaction.deferReply({ flags: 64 });
+    awaitingInput[user.id] = { step };
+    try { await user.send(msgs[interaction.customId]); await interaction.editReply({ content: "📩 Te mandei uma DM!" }); }
+    catch { await interaction.editReply({ content: "❌ Habilite as mensagens privadas!" }); }
+});
+
+// ══════════════════════════════════════════════════════════════
+//  ERRO / PROCESSO
+// ══════════════════════════════════════════════════════════════
+app.use((err, req, res, next) => { console.error("[EXPRESS]", err.message); res.status(500).json({ status: "error", message: "Erro interno." }); });
+process.on("unhandledRejection", r => console.error("[PROCESS] Rejeição:", r));
+process.on("uncaughtException",  e => console.error("[PROCESS] Exceção:", e.message));
+
+// ══════════════════════════════════════════════════════════════
+//  LOGIN DOS BOTS E START DO SERVIDOR
+// ══════════════════════════════════════════════════════════════
+async function loginBot(client, token, label) {
+    if (!token) { console.warn(`[${label}] Token ausente, pulando.`); return; }
+    try { await client.login(token); }
+    catch (e) { console.error(`[${label}] Erro ao logar:`, e.message); }
+}
+
+loginBot(clientLogs,   DISCORD_TOKEN_LOGS,   "LOGS");
+loginBot(clientPanel,  DISCORD_TOKEN_PANEL,  "PANEL");
+
+server.listen(port, () => console.log(`[SERVER] Porta ${port} — Cash Or Card API online ✅`));
